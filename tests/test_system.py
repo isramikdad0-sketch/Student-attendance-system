@@ -156,19 +156,75 @@ def test_marks_validation_rejects_out_of_range(temp_db: Path) -> None:
         db.upsert_mark(s1, subj, "Quiz", "Internal", 25.0, 20.0, 0.2, "2026-03-01", db_path=temp_db)
 
 
-def test_streamlit_all_pages_render_without_exceptions(
+def test_faculty_auth_hashing_and_verification(monkeypatch: pytest.MonkeyPatch) -> None:
+    import json
+    import auth
+
+    hashed = auth.hash_password("StrongPass!99", iterations=1000)
+    assert hashed.startswith("pbkdf2_sha256$1000$")
+    assert auth.verify_password("StrongPass!99", hashed) is True
+    assert auth.verify_password("wrong", hashed) is False
+
+    monkeypatch.setenv(
+        "SAMS_FACULTY_USERS_JSON",
+        json.dumps({"prof_a": hashed, "prof_b": "PlainSecret"}),
+    )
+    assert auth.authenticate_faculty("prof_a", "StrongPass!99") is True
+    assert auth.authenticate_faculty("prof_a", "bad") is False
+    assert auth.authenticate_faculty("prof_b", "PlainSecret") is True
+    assert auth.authenticate_faculty("unknown", "PlainSecret") is False
+
+
+def test_streamlit_public_readonly_and_faculty_login(
     temp_db: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    import json
     from streamlit.testing.v1 import AppTest
+    import auth
 
+    hashed = auth.hash_password("FacultyPass123", iterations=1000)
     monkeypatch.setenv("SAMS_DB_PATH", str(temp_db))
+    monkeypatch.setenv("SAMS_FACULTY_USERS_JSON", json.dumps({"faculty1": hashed}))
+
     app_path = Path(__file__).resolve().parent.parent / "app.py"
     at = AppTest.from_file(app_path, default_timeout=20)
     at.run()
     assert len(at.exception) == 0
 
+    # Public view-only mode: no reset button and no write buttons on any page
+    sidebar_btn_labels = [b.label for b in at.sidebar.button]
+    assert "🔄 Reset & Reseed Demo Data" not in sidebar_btn_labels
+
     radio = at.sidebar.radio[0]
     for option in radio.options:
         radio.set_value(option).run()
-        assert len(at.exception) == 0, f"Exception on page {option}: {at.exception}"
+        assert len(at.exception) == 0, f"Exception on page {option} (public): {at.exception}"
+        all_btn_labels = [b.label for b in at.button]
+        assert "💾 Save Attendance" not in all_btn_labels
+        assert "💾 Save Assessment Marks" not in all_btn_labels
+
+    # Sign in as faculty from Overview Dashboard via sidebar form
+    at.sidebar.radio[0].set_value("Overview Dashboard").run()
+    at.sidebar.text_input[0].set_value("faculty1")
+    at.sidebar.text_input[1].set_value("FacultyPass123")
+    for btn in at.sidebar.button:
+        if btn.label == "Sign In":
+            btn.click().run()
+            break
+
+    assert len(at.exception) == 0
+    assert "🔄 Reset & Reseed Demo Data" in [b.label for b in at.sidebar.button]
+
+    # Verify faculty edit controls appear cleanly on every page
+    radio = at.sidebar.radio[0]
+    for option in radio.options:
+        radio.set_value(option).run()
+        assert len(at.exception) == 0, f"Exception on page {option} (faculty): {at.exception}"
+
+    radio.set_value("Attendance Manager").run()
+    assert "💾 Save Attendance" in [b.label for b in at.button]
+
+    radio.set_value("Marks & Assessments").run()
+    assert "💾 Save Assessment Marks" in [b.label for b in at.button]
+
 

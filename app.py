@@ -11,6 +11,7 @@ import plotly.graph_objects as go
 import streamlit as st
 
 import analytics
+import auth
 import db
 
 st.set_page_config(
@@ -395,15 +396,132 @@ def render_overview_dashboard(
                     )
 
 
+def render_attendance_logs(
+    students_df: pd.DataFrame,
+    subjects_df: pd.DataFrame,
+    att_threshold: float,
+    is_faculty: bool,
+) -> None:
+    """Render filterable attendance summary, ledger, CSV export, and faculty-only delete."""
+    f1, f2, f3 = st.columns(3)
+    subj_filter_map = {"All Subjects": None}
+    subj_filter_map.update(
+        {f"{r['code']} — {r['name']}": int(r["id"]) for _, r in subjects_df.iterrows()}
+    )
+    stu_filter_map = {"All Students": None}
+    stu_filter_map.update(
+        {f"{r['roll_number']} — {r['name']}": int(r["id"]) for _, r in students_df.iterrows()}
+    )
+
+    chosen_subj = f1.selectbox("Filter by Subject", list(subj_filter_map.keys()))
+    chosen_stu = f2.selectbox("Filter by Student", list(stu_filter_map.keys()))
+    chosen_status = f3.multiselect(
+        "Status Filter",
+        list(db.ATTENDANCE_STATUSES),
+        default=list(db.ATTENDANCE_STATUSES),
+    )
+
+    logs = db.list_attendance(
+        subject_id=subj_filter_map[chosen_subj],
+        student_id=stu_filter_map[chosen_stu],
+    )
+    logs_df = pd.DataFrame(logs)
+    if not logs_df.empty and chosen_status:
+        logs_df = logs_df[logs_df["status"].isin(chosen_status)]
+
+    if logs_df.empty:
+        st.info("No matching attendance logs found.")
+        return
+
+    summary_df = analytics.compute_attendance_summary(
+        logs_df, ["roll_number", "student_name", "subject_code", "subject_name"]
+    )
+    below_thresh = summary_df[summary_df["attendance_pct"] < att_threshold]
+    if not below_thresh.empty:
+        st.warning(
+            f"{len(below_thresh)} student-subject pair(s) are below {att_threshold:.0f}% attendance."
+        )
+
+    st.subheader("Aggregated Attendance Summary")
+    st.dataframe(
+        summary_df.rename(
+            columns={
+                "roll_number": "Roll No",
+                "student_name": "Student",
+                "subject_code": "Code",
+                "subject_name": "Subject",
+                "total_classes": "Classes",
+                "present_count": "Present",
+                "late_count": "Late",
+                "absent_count": "Absent",
+                "attendance_pct": "Attendance %",
+            }
+        )[
+            [
+                "Roll No",
+                "Student",
+                "Code",
+                "Subject",
+                "Classes",
+                "Present",
+                "Late",
+                "Absent",
+                "Attendance %",
+            ]
+        ],
+        width="stretch",
+        hide_index=True,
+    )
+
+    st.subheader("Detailed Attendance Ledger")
+    st.dataframe(
+        logs_df[
+            [
+                "id",
+                "date",
+                "subject_code",
+                "roll_number",
+                "student_name",
+                "status",
+                "remarks",
+            ]
+        ],
+        width="stretch",
+        hide_index=True,
+    )
+    st.download_button(
+        "Download Attendance Logs (CSV)",
+        data=logs_df.to_csv(index=False).encode("utf-8"),
+        file_name="attendance_logs.csv",
+        mime="text/csv",
+    )
+
+    if is_faculty:
+        with st.expander("Delete an Attendance Record"):
+            del_id = st.number_input("Attendance Record ID", min_value=1, step=1)
+            if st.button("Delete Attendance Entry"):
+                db.delete_attendance(int(del_id))
+                st.success(f"Deleted attendance record #{int(del_id)}.")
+                st.rerun()
+
+
 def render_attendance_manager(
     data: dict[str, pd.DataFrame], att_threshold: float
 ) -> None:
     st.title("🗓️ Attendance Management")
     students_df = data["students"]
     subjects_df = data["subjects"]
+    is_faculty = auth.is_faculty_authenticated()
 
     if students_df.empty or subjects_df.empty:
-        st.warning("Add at least one student and one subject before managing attendance.")
+        st.warning("No student or subject records available.")
+        return
+
+    if not is_faculty:
+        st.info(
+            "🔒 Read-only public view. Sign in as **Faculty** in the sidebar to mark, edit, or delete attendance."
+        )
+        render_attendance_logs(students_df, subjects_df, att_threshold, is_faculty=False)
         return
 
     tab_mark, tab_logs = st.tabs(["Mark / Edit Daily Attendance", "Attendance Logs & Defaulters"])
@@ -487,113 +605,114 @@ def render_attendance_manager(
             st.rerun()
 
     with tab_logs:
-        f1, f2, f3 = st.columns(3)
-        subj_filter_map = {"All Subjects": None}
-        subj_filter_map.update(
-            {f"{r['code']} — {r['name']}": int(r["id"]) for _, r in subjects_df.iterrows()}
-        )
-        stu_filter_map = {"All Students": None}
-        stu_filter_map.update(
-            {f"{r['roll_number']} — {r['name']}": int(r["id"]) for _, r in students_df.iterrows()}
-        )
+        render_attendance_logs(students_df, subjects_df, att_threshold, is_faculty=True)
 
-        chosen_subj = f1.selectbox("Filter by Subject", list(subj_filter_map.keys()))
-        chosen_stu = f2.selectbox("Filter by Student", list(stu_filter_map.keys()))
-        chosen_status = f3.multiselect(
-            "Status Filter",
-            list(db.ATTENDANCE_STATUSES),
-            default=list(db.ATTENDANCE_STATUSES),
-        )
 
-        logs = db.list_attendance(
-            subject_id=subj_filter_map[chosen_subj],
-            student_id=stu_filter_map[chosen_stu],
-        )
-        logs_df = pd.DataFrame(logs)
-        if not logs_df.empty and chosen_status:
-            logs_df = logs_df[logs_df["status"].isin(chosen_status)]
+def render_marks_ledger(
+    students_df: pd.DataFrame,
+    subjects_df: pd.DataFrame,
+    is_faculty: bool,
+) -> None:
+    """Render filterable marks box plots, ledger table, CSV export, and faculty-only delete."""
+    f1, f2, f3 = st.columns(3)
+    subj_map = {"All Subjects": None}
+    subj_map.update(
+        {f"{r['code']} — {r['name']}": int(r["id"]) for _, r in subjects_df.iterrows()}
+    )
+    stu_map = {"All Students": None}
+    stu_map.update(
+        {f"{r['roll_number']} — {r['name']}": int(r["id"]) for _, r in students_df.iterrows()}
+    )
 
-        if logs_df.empty:
-            st.info("No matching attendance logs found.")
-        else:
-            summary_df = analytics.compute_attendance_summary(
-                logs_df, ["roll_number", "student_name", "subject_code", "subject_name"]
-            )
-            below_thresh = summary_df[summary_df["attendance_pct"] < att_threshold]
-            if not below_thresh.empty:
-                st.warning(
-                    f"{len(below_thresh)} student-subject pair(s) are below {att_threshold:.0f}% attendance."
-                )
+    sel_subj = f1.selectbox("Filter Subject", list(subj_map.keys()), key="ledger_subj")
+    sel_stu = f2.selectbox("Filter Student", list(stu_map.keys()), key="ledger_stu")
+    sel_types = f3.multiselect(
+        "Assessment Type", list(db.ASSESSMENT_TYPES), default=list(db.ASSESSMENT_TYPES)
+    )
 
-            st.subheader("Aggregated Attendance Summary")
-            st.dataframe(
-                summary_df.rename(
-                    columns={
-                        "roll_number": "Roll No",
-                        "student_name": "Student",
-                        "subject_code": "Code",
-                        "subject_name": "Subject",
-                        "total_classes": "Classes",
-                        "present_count": "Present",
-                        "late_count": "Late",
-                        "absent_count": "Absent",
-                        "attendance_pct": "Attendance %",
-                    }
-                )[
-                    [
-                        "Roll No",
-                        "Student",
-                        "Code",
-                        "Subject",
-                        "Classes",
-                        "Present",
-                        "Late",
-                        "Absent",
-                        "Attendance %",
-                    ]
-                ],
-                width="stretch",
-                hide_index=True,
-            )
+    marks_records = db.list_marks(
+        subject_id=subj_map[sel_subj],
+        student_id=stu_map[sel_stu],
+    )
+    marks_df = pd.DataFrame(marks_records)
+    if not marks_df.empty and sel_types:
+        marks_df = marks_df[marks_df["assessment_type"].isin(sel_types)]
 
-            st.subheader("Detailed Attendance Ledger")
-            st.dataframe(
-                logs_df[
-                    [
-                        "id",
-                        "date",
-                        "subject_code",
-                        "roll_number",
-                        "student_name",
-                        "status",
-                        "remarks",
-                    ]
-                ],
-                width="stretch",
-                hide_index=True,
-            )
-            st.download_button(
-                "Download Attendance Logs (CSV)",
-                data=logs_df.to_csv(index=False).encode("utf-8"),
-                file_name="attendance_logs.csv",
-                mime="text/csv",
-            )
+    if marks_df.empty:
+        st.info("No marks records match the selected filters.")
+        return
 
-            with st.expander("Delete an Attendance Record"):
-                del_id = st.number_input("Attendance Record ID", min_value=1, step=1)
-                if st.button("Delete Attendance Entry"):
-                    db.delete_attendance(int(del_id))
-                    st.success(f"Deleted attendance record #{int(del_id)}.")
-                    st.rerun()
+    marks_df["percentage"] = (
+        (marks_df["marks_obtained"] / marks_df["max_marks"]) * 100.0
+    ).round(1)
+
+    fig_box = px.box(
+        marks_df,
+        x="subject_code",
+        y="percentage",
+        color="assessment_type",
+        points="all",
+        hover_data=["student_name", "assessment_name"],
+        labels={
+            "subject_code": "Subject",
+            "percentage": "Score (%)",
+            "assessment_type": "Type",
+        },
+        title="Score Distribution Across Subjects & Assessment Types",
+    )
+    fig_box.update_layout(height=360, yaxis=dict(range=[0, 105]))
+    st.plotly_chart(fig_box, width="stretch")
+
+    st.dataframe(
+        marks_df[
+            [
+                "id",
+                "recorded_at",
+                "subject_code",
+                "roll_number",
+                "student_name",
+                "assessment_name",
+                "assessment_type",
+                "marks_obtained",
+                "max_marks",
+                "percentage",
+                "weightage",
+            ]
+        ],
+        width="stretch",
+        hide_index=True,
+    )
+    st.download_button(
+        "Download Marks Ledger (CSV)",
+        data=marks_df.to_csv(index=False).encode("utf-8"),
+        file_name="marks_ledger.csv",
+        mime="text/csv",
+    )
+
+    if is_faculty:
+        with st.expander("Delete a Mark Entry"):
+            mark_del_id = st.number_input("Mark Record ID", min_value=1, step=1)
+            if st.button("Delete Mark Entry"):
+                db.delete_mark(int(mark_del_id))
+                st.success(f"Deleted mark record #{int(mark_del_id)}.")
+                st.rerun()
 
 
 def render_marks_manager(data: dict[str, pd.DataFrame]) -> None:
     st.title("📝 Marks & Assessments Management")
     students_df = data["students"]
     subjects_df = data["subjects"]
+    is_faculty = auth.is_faculty_authenticated()
 
     if students_df.empty or subjects_df.empty:
-        st.warning("Add at least one student and one subject before recording marks.")
+        st.warning("No student or subject records available.")
+        return
+
+    if not is_faculty:
+        st.info(
+            "🔒 Read-only public view. Sign in as **Faculty** in the sidebar to record, edit, or delete marks."
+        )
+        render_marks_ledger(students_df, subjects_df, is_faculty=False)
         return
 
     tab_entry, tab_ledger = st.tabs(["Record / Edit Assessment Marks", "Marks Ledger & Distribution"])
@@ -690,146 +809,78 @@ def render_marks_manager(data: dict[str, pd.DataFrame]) -> None:
                     st.error(str(exc))
 
     with tab_ledger:
-        f1, f2, f3 = st.columns(3)
-        subj_map = {"All Subjects": None}
-        subj_map.update(
-            {f"{r['code']} — {r['name']}": int(r["id"]) for _, r in subjects_df.iterrows()}
-        )
-        stu_map = {"All Students": None}
-        stu_map.update(
-            {f"{r['roll_number']} — {r['name']}": int(r["id"]) for _, r in students_df.iterrows()}
-        )
-
-        sel_subj = f1.selectbox("Filter Subject", list(subj_map.keys()), key="ledger_subj")
-        sel_stu = f2.selectbox("Filter Student", list(stu_map.keys()), key="ledger_stu")
-        sel_types = f3.multiselect(
-            "Assessment Type", list(db.ASSESSMENT_TYPES), default=list(db.ASSESSMENT_TYPES)
-        )
-
-        marks_records = db.list_marks(
-            subject_id=subj_map[sel_subj],
-            student_id=stu_map[sel_stu],
-        )
-        marks_df = pd.DataFrame(marks_records)
-        if not marks_df.empty and sel_types:
-            marks_df = marks_df[marks_df["assessment_type"].isin(sel_types)]
-
-        if marks_df.empty:
-            st.info("No marks records match the selected filters.")
-        else:
-            marks_df["percentage"] = (
-                (marks_df["marks_obtained"] / marks_df["max_marks"]) * 100.0
-            ).round(1)
-
-            fig_box = px.box(
-                marks_df,
-                x="subject_code",
-                y="percentage",
-                color="assessment_type",
-                points="all",
-                hover_data=["student_name", "assessment_name"],
-                labels={
-                    "subject_code": "Subject",
-                    "percentage": "Score (%)",
-                    "assessment_type": "Type",
-                },
-                title="Score Distribution Across Subjects & Assessment Types",
-            )
-            fig_box.update_layout(height=360, yaxis=dict(range=[0, 105]))
-            st.plotly_chart(fig_box, width="stretch")
-
-            st.dataframe(
-                marks_df[
-                    [
-                        "id",
-                        "recorded_at",
-                        "subject_code",
-                        "roll_number",
-                        "student_name",
-                        "assessment_name",
-                        "assessment_type",
-                        "marks_obtained",
-                        "max_marks",
-                        "percentage",
-                        "weightage",
-                    ]
-                ],
-                width="stretch",
-                hide_index=True,
-            )
-            st.download_button(
-                "Download Marks Ledger (CSV)",
-                data=marks_df.to_csv(index=False).encode("utf-8"),
-                file_name="marks_ledger.csv",
-                mime="text/csv",
-            )
-
-            with st.expander("Delete a Mark Entry"):
-                mark_del_id = st.number_input("Mark Record ID", min_value=1, step=1)
-                if st.button("Delete Mark Entry"):
-                    db.delete_mark(int(mark_del_id))
-                    st.success(f"Deleted mark record #{int(mark_del_id)}.")
-                    st.rerun()
+        render_marks_ledger(students_df, subjects_df, is_faculty=True)
 
 
 def render_directory() -> None:
     st.title("👥 Student & Subject Directory")
+    is_faculty = auth.is_faculty_authenticated()
+    if not is_faculty:
+        st.info(
+            "🔒 Read-only public view. Sign in as **Faculty** in the sidebar to add, edit, or delete students and subjects."
+        )
+
     tab_students, tab_subjects = st.tabs(["Students", "Subjects"])
 
     with tab_students:
         students = db.list_students()
-        col_form, col_list = st.columns([1, 2])
+        if is_faculty:
+            col_form, col_list = st.columns([1, 2])
+        else:
+            col_form = None
+            col_list = st.container()
 
-        with col_form:
-            st.subheader("Add New Student")
-            with st.form("add_student_form", clear_on_submit=True):
-                roll_no = st.text_input("Roll Number *", placeholder="CS2024-013")
-                stu_name = st.text_input("Full Name *", placeholder="Priya Nair")
-                stu_email = st.text_input("Email", placeholder="priya.nair@campus.edu")
-                stu_dept = st.text_input("Department *", value="Computer Science")
-                stu_sem = st.number_input("Semester *", min_value=1, max_value=12, value=4)
-                submitted = st.form_submit_button("Add Student", type="primary")
-                if submitted:
-                    if not roll_no.strip() or not stu_name.strip() or not stu_dept.strip():
-                        st.error("Roll Number, Full Name, and Department are required.")
-                    else:
-                        try:
-                            db.add_student(roll_no, stu_name, stu_email, stu_dept, int(stu_sem))
-                            st.success(f"Added student {stu_name} ({roll_no}).")
+        if is_faculty and col_form is not None:
+            with col_form:
+                st.subheader("Add New Student")
+                with st.form("add_student_form", clear_on_submit=True):
+                    roll_no = st.text_input("Roll Number *", placeholder="CS2024-013")
+                    stu_name = st.text_input("Full Name *", placeholder="Priya Nair")
+                    stu_email = st.text_input("Email", placeholder="priya.nair@campus.edu")
+                    stu_dept = st.text_input("Department *", value="Computer Science")
+                    stu_sem = st.number_input("Semester *", min_value=1, max_value=12, value=4)
+                    submitted = st.form_submit_button("Add Student", type="primary")
+                    if submitted:
+                        if not roll_no.strip() or not stu_name.strip() or not stu_dept.strip():
+                            st.error("Roll Number, Full Name, and Department are required.")
+                        else:
+                            try:
+                                db.add_student(roll_no, stu_name, stu_email, stu_dept, int(stu_sem))
+                                st.success(f"Added student {stu_name} ({roll_no}).")
+                                st.rerun()
+                            except sqlite3.IntegrityError as exc:
+                                st.error(f"Could not add student (duplicate roll number or email): {exc}")
+
+                if students:
+                    st.subheader("Edit / Delete Student")
+                    stu_lookup = {f"{s['roll_number']} — {s['name']}": s for s in students}
+                    chosen_stu = st.selectbox("Select Student", list(stu_lookup.keys()))
+                    target = stu_lookup[chosen_stu]
+                    with st.form("edit_student_form"):
+                        e_roll = st.text_input("Roll Number", value=target["roll_number"])
+                        e_name = st.text_input("Full Name", value=target["name"])
+                        e_email = st.text_input("Email", value=target["email"] or "")
+                        e_dept = st.text_input("Department", value=target["department"])
+                        e_sem = st.number_input(
+                            "Semester", min_value=1, max_value=12, value=int(target["semester"])
+                        )
+                        b1, b2 = st.columns(2)
+                        update_btn = b1.form_submit_button("Update")
+                        delete_btn = b2.form_submit_button("Delete", type="secondary")
+
+                        if update_btn:
+                            try:
+                                db.update_student(
+                                    target["id"], e_roll, e_name, e_email, e_dept, int(e_sem)
+                                )
+                                st.success("Student updated.")
+                                st.rerun()
+                            except sqlite3.IntegrityError as exc:
+                                st.error(f"Update failed: {exc}")
+                        if delete_btn:
+                            db.delete_student(target["id"])
+                            st.warning(f"Deleted student {target['name']} and their records.")
                             st.rerun()
-                        except sqlite3.IntegrityError as exc:
-                            st.error(f"Could not add student (duplicate roll number or email): {exc}")
-
-            if students:
-                st.subheader("Edit / Delete Student")
-                stu_lookup = {f"{s['roll_number']} — {s['name']}": s for s in students}
-                chosen_stu = st.selectbox("Select Student", list(stu_lookup.keys()))
-                target = stu_lookup[chosen_stu]
-                with st.form("edit_student_form"):
-                    e_roll = st.text_input("Roll Number", value=target["roll_number"])
-                    e_name = st.text_input("Full Name", value=target["name"])
-                    e_email = st.text_input("Email", value=target["email"] or "")
-                    e_dept = st.text_input("Department", value=target["department"])
-                    e_sem = st.number_input(
-                        "Semester", min_value=1, max_value=12, value=int(target["semester"])
-                    )
-                    b1, b2 = st.columns(2)
-                    update_btn = b1.form_submit_button("Update")
-                    delete_btn = b2.form_submit_button("Delete", type="secondary")
-
-                    if update_btn:
-                        try:
-                            db.update_student(
-                                target["id"], e_roll, e_name, e_email, e_dept, int(e_sem)
-                            )
-                            st.success("Student updated.")
-                            st.rerun()
-                        except sqlite3.IntegrityError as exc:
-                            st.error(f"Update failed: {exc}")
-                    if delete_btn:
-                        db.delete_student(target["id"])
-                        st.warning(f"Deleted student {target['name']} and their records.")
-                        st.rerun()
 
         with col_list:
             st.subheader(f"Registered Students ({len(students)})")
@@ -840,56 +891,61 @@ def render_directory() -> None:
 
     with tab_subjects:
         subjects = db.list_subjects()
-        col_form, col_list = st.columns([1, 2])
+        if is_faculty:
+            col_form, col_list = st.columns([1, 2])
+        else:
+            col_form = None
+            col_list = st.container()
 
-        with col_form:
-            st.subheader("Add New Subject")
-            with st.form("add_subject_form", clear_on_submit=True):
-                code = st.text_input("Subject Code *", placeholder="CS404")
-                name = st.text_input("Subject Name *", placeholder="Machine Learning")
-                dept = st.text_input("Department *", value="Computer Science")
-                sem = st.number_input("Semester *", min_value=1, max_value=12, value=4)
-                credits = st.number_input("Credits *", min_value=1, max_value=10, value=4)
-                if st.form_submit_button("Add Subject", type="primary"):
-                    if not code.strip() or not name.strip() or not dept.strip():
-                        st.error("Code, Name, and Department are required.")
-                    else:
-                        try:
-                            db.add_subject(code, name, dept, int(sem), int(credits))
-                            st.success(f"Added subject {code.upper()} — {name}.")
-                            st.rerun()
-                        except sqlite3.IntegrityError as exc:
-                            st.error(f"Subject code already exists: {exc}")
+        if is_faculty and col_form is not None:
+            with col_form:
+                st.subheader("Add New Subject")
+                with st.form("add_subject_form", clear_on_submit=True):
+                    code = st.text_input("Subject Code *", placeholder="CS404")
+                    name = st.text_input("Subject Name *", placeholder="Machine Learning")
+                    dept = st.text_input("Department *", value="Computer Science")
+                    sem = st.number_input("Semester *", min_value=1, max_value=12, value=4)
+                    credits = st.number_input("Credits *", min_value=1, max_value=10, value=4)
+                    if st.form_submit_button("Add Subject", type="primary"):
+                        if not code.strip() or not name.strip() or not dept.strip():
+                            st.error("Code, Name, and Department are required.")
+                        else:
+                            try:
+                                db.add_subject(code, name, dept, int(sem), int(credits))
+                                st.success(f"Added subject {code.upper()} — {name}.")
+                                st.rerun()
+                            except sqlite3.IntegrityError as exc:
+                                st.error(f"Subject code already exists: {exc}")
 
-            if subjects:
-                st.subheader("Edit / Delete Subject")
-                subj_lookup = {f"{s['code']} — {s['name']}": s for s in subjects}
-                chosen_subj = st.selectbox("Select Subject", list(subj_lookup.keys()))
-                target_s = subj_lookup[chosen_subj]
-                with st.form("edit_subject_form"):
-                    e_code = st.text_input("Code", value=target_s["code"])
-                    e_name = st.text_input("Name", value=target_s["name"])
-                    e_dept = st.text_input("Department", value=target_s["department"])
-                    e_sem = st.number_input(
-                        "Semester", min_value=1, max_value=12, value=int(target_s["semester"])
-                    )
-                    e_cred = st.number_input(
-                        "Credits", min_value=1, max_value=10, value=int(target_s["credits"])
-                    )
-                    b1, b2 = st.columns(2)
-                    if b1.form_submit_button("Update"):
-                        try:
-                            db.update_subject(
-                                target_s["id"], e_code, e_name, e_dept, int(e_sem), int(e_cred)
-                            )
-                            st.success("Subject updated.")
+                if subjects:
+                    st.subheader("Edit / Delete Subject")
+                    subj_lookup = {f"{s['code']} — {s['name']}": s for s in subjects}
+                    chosen_subj = st.selectbox("Select Subject", list(subj_lookup.keys()))
+                    target_s = subj_lookup[chosen_subj]
+                    with st.form("edit_subject_form"):
+                        e_code = st.text_input("Code", value=target_s["code"])
+                        e_name = st.text_input("Name", value=target_s["name"])
+                        e_dept = st.text_input("Department", value=target_s["department"])
+                        e_sem = st.number_input(
+                            "Semester", min_value=1, max_value=12, value=int(target_s["semester"])
+                        )
+                        e_cred = st.number_input(
+                            "Credits", min_value=1, max_value=10, value=int(target_s["credits"])
+                        )
+                        b1, b2 = st.columns(2)
+                        if b1.form_submit_button("Update"):
+                            try:
+                                db.update_subject(
+                                    target_s["id"], e_code, e_name, e_dept, int(e_sem), int(e_cred)
+                                )
+                                st.success("Subject updated.")
+                                st.rerun()
+                            except sqlite3.IntegrityError as exc:
+                                st.error(f"Update failed: {exc}")
+                        if b2.form_submit_button("Delete", type="secondary"):
+                            db.delete_subject(target_s["id"])
+                            st.warning(f"Deleted subject {target_s['code']}.")
                             st.rerun()
-                        except sqlite3.IntegrityError as exc:
-                            st.error(f"Update failed: {exc}")
-                    if b2.form_submit_button("Delete", type="secondary"):
-                        db.delete_subject(target_s["id"])
-                        st.warning(f"Deleted subject {target_s['code']}.")
-                        st.rerun()
 
         with col_list:
             st.subheader(f"Subjects Catalog ({len(subjects)})")
@@ -1054,6 +1110,40 @@ def render_student_report_card(
         )
 
 
+def render_faculty_auth_sidebar() -> None:
+    """Render Faculty sign-in / sign-out controls in the sidebar."""
+    st.subheader("Access Control")
+    faculty_user = auth.get_current_faculty_user()
+
+    if faculty_user:
+        st.success(f"🔓 Faculty Mode: **{faculty_user}**")
+        if st.button("Sign Out", width="stretch"):
+            auth.sign_out_faculty()
+            st.rerun()
+        return
+
+    st.caption("🔒 Public View-Only Mode (edits disabled)")
+    configured_users = auth.get_configured_faculty_users()
+    with st.expander("Faculty Sign In"):
+        if not configured_users:
+            st.warning(
+                "No `[faculty_users]` configured in Streamlit Secrets yet. "
+                "Add faculty credentials in App Settings → Secrets to enable editing."
+            )
+            return
+
+        with st.form("faculty_login_form", clear_on_submit=False):
+            username = st.text_input("Username")
+            password = st.text_input("Password", type="password")
+            if st.form_submit_button("Sign In", type="primary", width="stretch"):
+                if auth.authenticate_faculty(username, password):
+                    auth.sign_in_faculty(username)
+                    st.success("Signed in as Faculty.")
+                    st.rerun()
+                else:
+                    st.error("Invalid faculty username or password.")
+
+
 def main() -> None:
     ensure_initialized()
     data = analytics.load_dataframes()
@@ -1072,6 +1162,9 @@ def main() -> None:
             ],
             label_visibility="collapsed",
         )
+
+        st.divider()
+        render_faculty_auth_sidebar()
 
         st.divider()
         st.subheader("Filters & Thresholds")
@@ -1096,10 +1189,11 @@ def main() -> None:
             f"**{len(data['attendance'])}** attendance • "
             f"**{len(data['marks'])}** marks"
         )
-        if st.button("🔄 Reset & Reseed Demo Data", width="stretch"):
-            db.seed_sample_data(force=True)
-            st.success("Database reseeded with sample records.")
-            st.rerun()
+        if auth.is_faculty_authenticated():
+            if st.button("🔄 Reset & Reseed Demo Data", width="stretch"):
+                db.seed_sample_data(force=True)
+                st.success("Database reseeded with sample records.")
+                st.rerun()
 
     filtered = filter_dataframes(data, dept_filter, sem_filter)
 

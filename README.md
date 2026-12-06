@@ -37,10 +37,29 @@ streamlit run app.py
 .\.venv\Scripts\pytest.exe -v
 ```
 
-## Public Hosting (Streamlit Community Cloud)
+## Public Hosting & Faculty Access Control (Streamlit Community Cloud)
 
-1. Push this repository to GitHub (public or private).
+- **Public View-Only Mode**: Anyone with the public link can view dashboards, attendance logs, marks ledgers, and student report cards without modifying data.
+- **Faculty Sign-In**: Only signed-in faculty can mark/edit attendance, record/edit marks, manage students/subjects, delete records, or reset demo data.
+
+### Configure Faculty Credentials
+Copy `.streamlit/secrets.toml.example` to `.streamlit/secrets.toml` locally (or paste it into **Streamlit Community Cloud → App Settings → Secrets**):
+
+```toml
+[faculty_users]
+faculty1 = "your-strong-password"
+```
+
+Optionally generate a PBKDF2-SHA256 hash instead of storing plaintext:
+
+```powershell
+.\.venv\Scripts\python.exe -c "import auth; print(auth.hash_password('your-strong-password'))"
+```
+
+### Deploy Steps
+1. Push this repository to GitHub.
 2. Go to [share.streamlit.io](https://share.streamlit.io/) and sign in with GitHub.
-3. Click **Create app** (or **New app**), select this repository, branch `main`, and main file path `app.py`.
-4. Click **Deploy** — Streamlit Cloud installs `requirements.txt` and automatically initializes & seeds the SQLite database on first launch.
+3. Select this repository, branch `main`, and main file path `app.py`.
+4. Add `[faculty_users]` in **App Settings → Secrets** and click **Deploy**.
+
 
